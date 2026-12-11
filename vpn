@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+# @zunder.name   VPN
+# @zunder.prefix vpn
+# @zunder.help vpn open — open VPN control (vortix's interactive dashboard)
+# @zunder.help vpn import [filter|path] — import a VPN configuration
+# @zunder.help vpn connect <query> — connect to a VPN profile
+# @zunder.help vpn disconnect — disconnect the active VPN
+# @zunder.help vpn list — list all the VPN profiles
+#
+# A thin wrapper around vortix (https://github.com/Harry-kp/vortix, pacman
+# `extra`/`cachyos-extra-v3`) — vortix owns the whole VPN stack (WireGuard/
+# OpenVPN via wg-quick/openvpn); this plugin only shells out to its CLI, never
+# touches /etc/wireguard or systemd units itself. `net` stays NetworkManager-only
+# (Wi-Fi/Ethernet/DNS/IP); the two never manage the same connections.
+#
+# Root via `sudo -n vortix ...`, NOT pkexec: Noctalia's polkit agent dialog
+# never received keyboard focus from niri (niri-wm/niri#4419, fixed upstream
+# but not in any released version yet) and hiding zunder before the prompt
+# didn't fix it either. [USER-YES 2026-11-08, informed]: scoped NOPASSWD
+# sudoers rule for `/usr/bin/vortix` only (any args) — `/etc/sudoers.d/
+# 90-vortix-nopasswd` — explicitly chosen over continuing to fight the polkit
+# focus bug. This is the ONE exception to archx's "NOPASSWD only for
+# close-ssh" policy; `-n` makes every call fail fast instead of hanging if that
+# rule is ever missing, rather than silently blocking on a password prompt
+# that a backgrounded `run` action could never answer.
+import json, os, shlex, shutil, subprocess, sys
+
+RAW = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+q = RAW.lower()
+WORDS = q.split()
+KW = WORDS[0] if WORDS else ""
+ZUNDER = shutil.which("zunder") or os.path.expanduser("~/.cache/zunder-trial/zunder-0.3.6/zunder")
+REOPEN = f"; {ZUNDER} show 'vpn '"
+G_VPN, G_IMPORT = "\U000f0582", "\U000f0a53"
+
+
+def sh(*a):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(a, 1, "", str(e))
+
+
+def fail(what):
+    return f" || notify-send -a VPN {shlex.quote(what + ' failed')}"
+
+
+def out(title, sub, glyph, action, hint="", reopen=REOPEN, match=True):
+    if match and q not in f"{title} {sub}".lower():
+        return
+    if reopen and "run" in action:
+        action = {"run": action["run"] + reopen}
+    print(json.dumps({"title": title, "subtitle": sub, "glyph": glyph, "hint": hint, "action": action, "actions": []}))
+
+
+def parse_envelope(stdout, returncode, stderr, empty, label):
+    try:
+        data = json.loads(stdout) if stdout else {}
+    except ValueError as e:
+        return empty, f"vortix {label} returned bad JSON: {e}"
+    if returncode != 0 or not data.get("ok"):
+        err = (data.get("error") or {}).get("message") if data else None
+        return empty, err or stderr.strip() or f"vortix {label} exited {returncode}"
+    return data.get("data") or empty, None
+
+
+def parse_list_response(stdout, returncode, stderr):
+    return parse_envelope(stdout, returncode, stderr, [], "list")
+
+
+def parse_status_response(stdout, returncode, stderr):
+    return parse_envelope(stdout, returncode, stderr, {}, "status")
+
+
+def vortix_list():
+    r = sh("sudo", "-n", "vortix", "list", "--json")
+    return parse_list_response(r.stdout, r.returncode, r.stderr)
+
+
+def vortix_status():
+    r = sh("sudo", "-n", "vortix", "status", "--json")
+    return parse_status_response(r.stdout, r.returncode, r.stderr)
+
+
+def dl_dir():
+    return sh("xdg-user-dir", "DOWNLOAD").stdout.strip() or os.path.expanduser("~/Downloads")
+
+
+def import_files(arg):
+    typed = os.path.expanduser(arg)
+    found = [typed] if arg and os.path.isfile(typed) and not os.path.islink(typed) else []
+    for d in dict.fromkeys((dl_dir(), os.path.expanduser("~"))):
+        try:
+            found += sorted(
+                e.path for e in os.scandir(d)
+                if e.is_file(follow_symlinks=False) and arg.lower() in e.name.lower()
+                and e.name.lower().endswith((".conf", ".ovpn"))
+            )
+        except OSError:
+            pass
+    return list(dict.fromkeys(found))
+
+
+def cmd_import(arg):
+    files = import_files(arg)
+    for path in files:
+        shown = path.replace(os.path.expanduser("~"), "~", 1)
+        out(os.path.basename(path), f"{shown} · Enter imports", G_IMPORT,
+            {"run": shlex.join(["vortix", "import", path, "--json"]) + fail("Import")}, match=False)
+    if not files:
+        out("No VPN profile file found", "put a .conf / .ovpn in Downloads or ~, or type its path",
+            G_IMPORT, {"fill": "vpn import "}, match=False)
+
+
+def cmd_connect(arg, profiles):
+    hits = [p for p in profiles if arg in p.get("name", "").lower()]
+    for p in hits:
+        name, proto = p["name"], p.get("protocol", "")
+        if p.get("connected"):
+            out(name, f"{proto} · already connected", G_VPN, {"fill": "vpn disconnect"}, match=False)
+        else:
+            out(name, proto, G_VPN,
+                {"run": shlex.join(["sudo", "-n", "vortix", "up", name, "--json"]) + fail("Connect")}, match=False)
+    if not hits:
+        out("No profile matches" if arg else "No VPN profiles yet", "vpn import brings one in",
+            G_VPN, {"fill": "vpn import "}, match=False)
+
+
+def cmd_disconnect(profiles):
+    active = [p for p in profiles if p.get("connected")]
+    if not active:
+        return out("No VPN connected", "vpn list shows your profiles", G_VPN, {"fill": "vpn list"}, match=False)
+    out("Disconnect VPN", ", ".join(p["name"] for p in active), G_VPN,
+        {"run": "sudo -n vortix down --json" + fail("Disconnect")}, match=False)
+
+
+def cmd_list(profiles):
+    for p in profiles:
+        name, proto = p["name"], p.get("protocol", "")
+        connected = p.get("connected")
+        sub = "connected" if connected else "disconnected"
+        action = {"run": shlex.join(["sudo", "-n", "vortix", "down" if connected else "up", name, "--json"])
+                  + fail("Disconnect" if connected else "Connect")}
+        out(name, f"{proto} · {sub}", G_VPN, action, "disconnect" if connected else "connect", match=False)
+    if not profiles:
+        out("No VPN profiles yet", "vpn import brings one in", G_VPN, {"fill": "vpn import "}, match=False)
+
+
+def status_row():
+    status, err = vortix_status()
+    if err:
+        return out("VPN status unavailable", err, G_VPN, {"fill": "vpn list"}, match=False)
+    conn = status.get("connection")
+    if not conn:
+        return out("No VPN connected", "vpn list shows your profiles", G_VPN, {"fill": "vpn list"}, match=False)
+    net, sec = status.get("network") or {}, status.get("security") or {}
+    bits = []
+    if net.get("server"):
+        bits.append(f"via {net['server']}")
+    if net.get("internal_ip"):
+        bits.append(net["internal_ip"])
+    mode = sec.get("killswitch_mode")
+    if mode and mode != "off":
+        bits.append(f"kill switch {mode}")
+    sub = " · ".join(bits) if bits else conn.get("state", "")
+    title = f"{conn.get('profile', '?')} — {conn.get('protocol', '')} connected"
+    out(title, sub, G_VPN, {"fill": "vpn list"}, match=False)
+
+
+def commands(prefix):
+    rows = [
+        ("open", "Open VPN control", G_VPN, {"term": "sudo -n vortix"}),
+        ("import", "Import a VPN configuration", G_IMPORT, {"fill": "vpn import "}),
+        ("connect", "Connect to a VPN profile", G_VPN, {"fill": "vpn connect "}),
+        ("disconnect", "Disconnect from the VPN", G_VPN, {"run": "sudo -n vortix down --json" + fail("Disconnect")}),
+        ("list", "List all the VPN profiles", G_VPN, {"fill": "vpn list"}),
+    ]
+    for key, title, glyph, action in rows:
+        if key.startswith(prefix):
+            out(title, f"vpn {key}", glyph, action, f"vpn {key}", match=False)
+
+
+def selftest():
+    ok = json.dumps({"ok": True, "data": [{"name": "work", "protocol": "WireGuard", "connected": True}]})
+    data, err = parse_list_response(ok, 0, "")
+    assert err is None and data[0]["name"] == "work"
+    failed = json.dumps({"ok": False, "error": {"message": "Could not acquire the vortix lifecycle lock"}})
+    data, err = parse_list_response(failed, 1, "")
+    assert data == [] and "lifecycle lock" in err
+    data, err = parse_list_response("not json", 1, "boom")
+    assert data == [] and "bad JSON" in err
+    data, err = parse_list_response("", 1, "")
+    assert data == [] and "exited 1" in err
+    status_ok = json.dumps({"ok": True, "data": {"connection": {"profile": "work", "protocol": "WireGuard"},
+                                                   "network": {"server": "1.2.3.4:51820", "internal_ip": "10.0.0.2"},
+                                                   "security": {"killswitch_mode": "off"}}})
+    data, err = parse_status_response(status_ok, 0, "")
+    assert err is None and data["connection"]["profile"] == "work"
+    status_none = json.dumps({"ok": True, "data": {"connection": None}})
+    data, err = parse_status_response(status_none, 0, "")
+    assert err is None and data["connection"] is None
+    print("selftest ok")
+
+
+def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
+        return selftest()
+    if KW == "open" and len(WORDS) == 1:
+        return out("Open VPN control", "vortix — interactive dashboard", G_VPN,
+                    {"term": "sudo -n vortix"}, match=False)
+    if KW == "import":
+        return cmd_import(RAW.split(None, 1)[1] if len(WORDS) > 1 else "")
+    if KW in ("connect", "disconnect", "list"):
+        profiles, err = vortix_list()
+        if err:
+            out("vortix unavailable", err, G_VPN, {"fill": "vpn "}, match=False)
+        if KW == "connect":
+            return cmd_connect(" ".join(WORDS[1:]), profiles)
+        if KW == "disconnect":
+            return cmd_disconnect(profiles)
+        return cmd_list(profiles)
+    if not q:
+        status_row()
+    commands(q)
+
+
+main()
